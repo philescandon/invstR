@@ -1,0 +1,6 @@
+# Environment Variables for Market Movers Dashboard
+# Copy this file to .Renviron and add your actual API keys
+
+# NY Times API Key (optional - app will work without it using Google News and Yahoo Finance)
+# Get a free API key at: https://developer.nytimes.com/
+NYT_API_KEY=your_api_key_here

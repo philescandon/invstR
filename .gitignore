@@ -1,0 +1,28 @@
+# R session files
+.RData
+.Rhistory
+.Rproj.user
+*.Rproj
+
+# Cached data (rebuilt at runtime)
+data/*.rds
+data/*.csv
+
+# Daily archive snapshots (built locally over time)
+data/archive/*.rds
+
+# Environment files (API keys)
+.env
+.Renviron
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Shiny specific
+rsconnect/
+
+# Keep directory structure
+!data/.gitkeep
+!data/archive/.gitkeep
+!www/.gitkeep
