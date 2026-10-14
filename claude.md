@@ -176,3 +176,35 @@ Document IDE and tool settings:
 **Type:** Reproducible Research
 **Output Format:** HTML reports with embedded plots
 ```
+
+
+<!-- NOTE: This repo currently uses 'master' as default branch -->
+
+## Git Conventions
+
+### Commit Messages
+Format: Conventional Commits
+```
+type(scope): description
+```
+- Imperative mood, lowercase, no trailing period
+- Subject line max 72 characters
+- Body (optional): explain WHY, not WHAT — the diff shows what
+- Separate subject from body with a blank line
+
+Types: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `ci`, `perf`, `build`
+Scope: module or area affected (optional but preferred)
+
+### Branch Naming
+```
+type/short-kebab-description
+```
+Examples: `feat/user-dashboard`, `fix/memory-leak-parser`, `chore/update-deps`
+
+### Rules
+- Default branch: main (migrate from master where applicable)
+- Always create new commits — never amend existing ones
+- Do NOT push to remote unless explicitly told to
+- Do NOT force-push under any circumstances
+- Squash commits into one clean commit before merging unless told otherwise
+- Include `Co-Authored-By` trailer when Claude contributes

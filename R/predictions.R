@@ -3,6 +3,7 @@
 
 library(tidyverse)
 library(lubridate)
+library(TTR)  # RSI, MACD, ADX, stochastic (Wilder smoothing etc.)
 
 #' Calculate technical indicators
 #'
@@ -96,26 +97,9 @@ calculate_rsi <- function(prices, period = 14) {
     return(NA)
   }
 
-  # Calculate price changes
-  changes <- diff(prices)
+  # TTR::RSI uses Wilder smoothing, the standard RSI definition
+  rsi <- as.numeric(tail(TTR::RSI(prices, n = period), 1))
 
-  # Separate gains and losses
-  gains <- ifelse(changes > 0, changes, 0)
-  losses <- ifelse(changes < 0, abs(changes), 0)
-
-  # Calculate average gains and losses
-  avg_gain <- mean(tail(gains, period))
-  avg_loss <- mean(tail(losses, period))
-
-  if (avg_loss == 0) {
-    return(100)
-  }
-
-  # Calculate RS and RSI
-  rs <- avg_gain / avg_loss
-  rsi <- 100 - (100 / (1 + rs))
-
-  return(rsi)
 }
 
 #' Calculate MACD (Moving Average Convergence Divergence)
@@ -128,17 +112,10 @@ calculate_macd <- function(prices) {
     return(list(macd_line = NA, signal_line = NA, histogram = NA))
   }
 
-  # Calculate EMAs
-  ema_12 <- calculate_ema(prices, 12)
-  ema_26 <- calculate_ema(prices, 26)
-
-  # MACD line
-  macd_line <- tail(ema_12, 1) - tail(ema_26, 1)
-
-  # Signal line (9-day EMA of MACD) - simplified
-  signal_line <- macd_line * 0.9  # Simplified
-
-  # Histogram
+  # TTR::MACD builds the real signal line (9-period EMA of the MACD series)
+  m <- TTR::MACD(prices, nFast = 12, nSlow = 26, nSig = 9)
+  macd_line <- as.numeric(tail(m[, "macd"], 1))
+  signal_line <- as.numeric(tail(m[, "signal"], 1))
   histogram <- macd_line - signal_line
 
   list(
@@ -160,13 +137,14 @@ calculate_ema <- function(prices, period) {
   }
 
   alpha <- 2 / (period + 1)
-  ema <- numeric(length(prices))
+  # NA (not 0) before the first full window so early values can't leak into math
+  ema <- rep(NA_real_, length(prices))
 
   # Start with SMA for first value
   ema[period] <- mean(prices[1:period])
 
   # Calculate EMA for remaining values
-  for (i in (period + 1):length(prices)) {
+  for (i in seq_along(prices)[-seq_len(period)]) {
     ema[i] <- prices[i] * alpha + ema[i - 1] * (1 - alpha)
   }
 
@@ -239,50 +217,15 @@ calculate_adx <- function(high, low, close, period = 14) {
     return(list(adx = NA, plus_di = NA, minus_di = NA))
   }
 
-  # Calculate directional movement
-  plus_dm <- numeric(length(high))
-  minus_dm <- numeric(length(high))
-  tr <- numeric(length(high))
-
-  for (i in 2:length(high)) {
-    high_diff <- high[i] - high[i - 1]
-    low_diff <- low[i - 1] - low[i]
-
-    # +DM and -DM
-    plus_dm[i] <- if (high_diff > low_diff && high_diff > 0) high_diff else 0
-    minus_dm[i] <- if (low_diff > high_diff && low_diff > 0) low_diff else 0
-
-    # True Range
-    tr[i] <- max(
-      high[i] - low[i],
-      abs(high[i] - close[i - 1]),
-      abs(low[i] - close[i - 1])
-    )
-  }
-
-  # Calculate smoothed averages
-  plus_dm_avg <- mean(tail(plus_dm, period))
-  minus_dm_avg <- mean(tail(minus_dm, period))
-  tr_avg <- mean(tail(tr, period))
-
-  # Calculate Directional Indicators
-  plus_di <- if (tr_avg > 0) (plus_dm_avg / tr_avg) * 100 else 0
-  minus_di <- if (tr_avg > 0) (minus_dm_avg / tr_avg) * 100 else 0
-
-  # Calculate DX and ADX
-  dx <- if ((plus_di + minus_di) > 0) {
-    abs(plus_di - minus_di) / (plus_di + minus_di) * 100
-  } else {
-    0
-  }
-
-  # ADX is smoothed DX (simplified as single value)
-  adx <- dx
+  # TTR::ADX applies Wilder smoothing; ADX needs roughly 2 * period bars to settle
+  hlc <- cbind(high = high, low = low, close = close)
+  res <- TTR::ADX(hlc, n = period)
+  last <- tail(res, 1)
 
   list(
-    adx = adx,
-    plus_di = plus_di,
-    minus_di = minus_di
+    adx = as.numeric(last[, "ADX"]),
+    plus_di = as.numeric(last[, "DIp"]),
+    minus_di = as.numeric(last[, "DIn"])
   )
 }
 
@@ -299,23 +242,12 @@ calculate_stochastic <- function(high, low, close, period = 14) {
     return(list(k = NA, d = NA))
   }
 
-  # Get recent period
-  recent_high <- tail(high, period)
-  recent_low <- tail(low, period)
-  current_close <- tail(close, 1)
-
-  # Calculate %K
-  highest_high <- max(recent_high)
-  lowest_low <- min(recent_low)
-
-  k <- if ((highest_high - lowest_low) > 0) {
-    ((current_close - lowest_low) / (highest_high - lowest_low)) * 100
-  } else {
-    50
-  }
-
-  # Calculate %D (3-period SMA of %K) - simplified as single K value
-  d <- k * 0.9  # Simplified smoothing
+  # %K over the full series, %D = 3-period SMA of %K (TTR::stoch default)
+  hlc <- cbind(high = high, low = low, close = close)
+  st <- TTR::stoch(hlc, nFastK = period, nFastD = 3, nSlowD = 3,
+                   maType = "SMA", smooth = 1)
+  k <- as.numeric(tail(st[, "fastK"], 1)) * 100
+  d <- as.numeric(tail(st[, "fastD"], 1)) * 100
 
   list(
     k = k,
@@ -328,10 +260,10 @@ calculate_stochastic <- function(high, low, close, period = 14) {
 #' @param ticker Stock ticker
 #' @param stock_data Current stock data
 #' @return List with prediction and signals
-predict_technical <- function(ticker, stock_data) {
+predict_technical <- function(ticker, stock_data, historical = NULL) {
 
-  # Fetch historical data
-  historical <- fetch_historical_data(ticker)
+  # Use pre-fetched history when the caller has it; fall back to a fetch.
+  if (is.null(historical)) historical <- fetch_historical_data(ticker)
 
   if (is.null(historical)) {
     return(list(
@@ -457,6 +389,18 @@ predict_technical <- function(ticker, stock_data) {
   }
 
   # Calculate overall direction
+  # No usable signals: return neutral instead of NaN from mean(numeric(0))
+  if (length(signal_scores) == 0) {
+    return(list(
+      ticker = ticker,
+      prediction = "Hold",
+      confidence = "Low",
+      signals = "No usable signals",
+      direction = 0,
+      indicators = indicators
+    ))
+  }
+
   avg_score <- mean(signal_scores)
 
   prediction <- case_when(
@@ -520,9 +464,9 @@ predict_sentiment <- function(ticker, news_by_ticker) {
 #' @param ticker Stock ticker
 #' @param stock_data Current stock data
 #' @return List with forecast
-predict_timeseries <- function(ticker, stock_data) {
+predict_timeseries <- function(ticker, stock_data, historical = NULL) {
 
-  historical <- fetch_historical_data(ticker)
+  if (is.null(historical)) historical <- fetch_historical_data(ticker)
 
   if (is.null(historical) || nrow(historical) < 7) {
     return(list(
@@ -538,13 +482,14 @@ predict_timeseries <- function(ticker, stock_data) {
   recent_data <- tail(historical, 7) %>%
     mutate(day_index = row_number())
 
-  model <- lm(close ~ day_index, data = recent_data)
+  # Fit on log(price) so the trend is in percentage terms
+  model <- lm(log(close) ~ day_index, data = recent_data)
 
   slope <- coef(model)[2]
   current_price <- tail(recent_data$close, 1)
 
   # Predict next day
-  next_day_pred <- predict(model, newdata = data.frame(day_index = 8))
+  next_day_pred <- exp(predict(model, newdata = data.frame(day_index = 8)))
 
   change_pct <- ((next_day_pred - current_price) / current_price) * 100
 
@@ -573,7 +518,8 @@ predict_timeseries <- function(ticker, stock_data) {
       round(change_pct, 2),
       "% move (R²=", round(r_squared, 2), ")"
     ),
-    direction = change_pct / 10,  # Normalize to -1 to 1 scale
+    # Scale to roughly -1..1 and clamp so outliers can't dominate the combined score
+    direction = pmax(-1, pmin(1, change_pct / 10)),
     forecast_price = next_day_pred
   )
 }
@@ -584,11 +530,13 @@ predict_timeseries <- function(ticker, stock_data) {
 #' @param stock_data Current stock data
 #' @param news_by_ticker News data
 #' @return List with combined prediction
-predict_combined <- function(ticker, stock_data, news_by_ticker) {
+predict_combined <- function(ticker, stock_data, news_by_ticker, historical = NULL) {
 
-  tech <- predict_technical(ticker, stock_data)
+  # Fetch once here so technical and time-series share the same bars.
+  if (is.null(historical)) historical <- fetch_historical_data(ticker)
+  tech <- predict_technical(ticker, stock_data, historical)
   sent <- predict_sentiment(ticker, news_by_ticker)
-  time <- predict_timeseries(ticker, stock_data)
+  time <- predict_timeseries(ticker, stock_data, historical)
 
   # Weight the predictions
   tech_weight <- case_when(
@@ -656,7 +604,10 @@ predict_combined <- function(ticker, stock_data, news_by_ticker) {
 #' @param method Prediction method
 #' @param news_by_ticker News data (optional)
 #' @return tibble with predictions
-generate_predictions <- function(stock_data, method = "combined", news_by_ticker = NULL) {
+# history: named list of per-ticker OHLCV tibbles from fetch_history_for_tickers().
+# When supplied, no method triggers a network call.
+generate_predictions <- function(stock_data, method = "combined", news_by_ticker = NULL,
+                                 history = NULL) {
 
   if (is.null(stock_data) || nrow(stock_data) == 0) {
     return(NULL)
@@ -664,12 +615,13 @@ generate_predictions <- function(stock_data, method = "combined", news_by_ticker
 
   predictions <- map(stock_data$ticker, function(ticker) {
     tryCatch({
+      hist <- history[[ticker]]
       result <- switch(method,
-        "technical" = predict_technical(ticker, stock_data),
+        "technical" = predict_technical(ticker, stock_data, hist),
         "sentiment" = predict_sentiment(ticker, news_by_ticker),
-        "timeseries" = predict_timeseries(ticker, stock_data),
-        "combined" = predict_combined(ticker, stock_data, news_by_ticker),
-        predict_combined(ticker, stock_data, news_by_ticker)
+        "timeseries" = predict_timeseries(ticker, stock_data, hist),
+        "combined" = predict_combined(ticker, stock_data, news_by_ticker, hist),
+        predict_combined(ticker, stock_data, news_by_ticker, hist)
       )
 
       tibble(

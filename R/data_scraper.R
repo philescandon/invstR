@@ -12,7 +12,33 @@ library(quantmod)
 #'
 #' @param ticker Stock ticker symbol
 #' @return tibble with stock data or NULL if error
-fetch_single_ticker <- function(ticker) {
+# ---- Volume helpers -------------------------------------------------------
+# One definition of "volume change" for every mode: the session's volume
+# against the mean of the prior N completed sessions. For a live, in-progress
+# session the average is pro-rated by the fraction of the 6.5-hour session
+# that has elapsed, so 9:45 AM is not compared with a full day.
+VOLUME_AVG_SESSIONS <- 20
+
+# Fraction of the regular NYSE session (09:30-16:00 ET) elapsed right now.
+session_fraction <- function(now = Sys.time()) {
+  et <- lubridate::with_tz(now, "America/New_York")
+  mins <- as.numeric(difftime(et, lubridate::floor_date(et, "day"), units = "mins")) - 570
+  pmin(pmax(mins / 390, 0.1), 1)  # floor at 10% so the first minutes do not explode
+}
+
+# Mean volume of the N sessions strictly before `before_date`.
+avg_volume_before <- function(hist, before_date, n = VOLUME_AVG_SESSIONS) {
+  if (is.null(hist) || nrow(hist) == 0) return(NA_real_)
+  v <- hist %>% filter(date < before_date) %>% arrange(date) %>% slice_tail(n = n) %>% pull(volume)
+  if (length(v) == 0) NA_real_ else mean(v, na.rm = TRUE)
+}
+
+volume_change_vs_avg <- function(volume, avg_volume, fraction = 1) {
+  if (is.na(volume) || is.na(avg_volume) || avg_volume <= 0) return(NA_real_)
+  (volume / (avg_volume * fraction) - 1) * 100
+}
+
+fetch_single_ticker <- function(ticker, history = NULL) {
   tryCatch({
     # Use quantmod to get quote data
     suppressWarnings({
@@ -51,21 +77,19 @@ fetch_single_ticker <- function(ticker) {
       NA
     }
 
-    # Estimate average volume from historical data (last 30 days)
-    avg_volume <- tryCatch({
-      hist_data <- getSymbols(ticker, src = "yahoo", auto.assign = FALSE,
-                              from = Sys.Date() - 30, to = Sys.Date())
-      mean(Vo(hist_data), na.rm = TRUE)
-    }, error = function(e) {
-      NA
-    })
+    # Average volume of the prior 20 completed sessions. Uses the history
+    # already fetched for predictions when available (saves a Yahoo call).
+    hist_for_avg <- history
+    if (is.null(hist_for_avg)) hist_for_avg <- fetch_historical_data(ticker, days = 45)
+    trade_date <- as.Date(quote_data$`Trade Time`)
+    if (length(trade_date) == 0 || is.na(trade_date)) trade_date <- Sys.Date()
+    avg_volume <- avg_volume_before(hist_for_avg, trade_date)
 
-    # Volume change percentage
-    volume_change_pct <- if (!is.na(volume) && !is.na(avg_volume) && avg_volume > 0) {
-      ((volume - avg_volume) / avg_volume) * 100
-    } else {
-      NA
-    }
+    # Pro-rate only while this session is still in progress.
+    session_live <- trade_date == Sys.Date() && session_fraction() < 1
+    volume_change_pct <- volume_change_vs_avg(
+      volume, avg_volume, if (session_live) session_fraction() else 1
+    )
 
     # Get market cap (approximate from Yahoo if available)
     market_cap <- tryCatch({
@@ -153,11 +177,11 @@ fetch_single_ticker <- function(ticker) {
 #'
 #' @param tickers Vector of ticker symbols
 #' @return tibble with combined stock data
-fetch_stock_data <- function(tickers) {
+fetch_stock_data <- function(tickers, history = NULL) {
   # Add small delay between requests to be respectful
   results <- map(tickers, function(ticker) {
     Sys.sleep(0.5)  # 500ms delay between requests
-    fetch_single_ticker(ticker)
+    fetch_single_ticker(ticker, history = history[[ticker]])
   })
 
   # Combine results, filtering out NULLs
@@ -174,11 +198,11 @@ fetch_stock_data <- function(tickers) {
 #'
 #' @param tickers Vector of ticker symbols
 #' @return List with data and error message
-safely_fetch_stock_data <- function(tickers) {
+safely_fetch_stock_data <- function(tickers, history = NULL) {
   result <- list(data = NULL, error = NULL)
 
   tryCatch({
-    data <- fetch_stock_data(tickers)
+    data <- fetch_stock_data(tickers, history = history)
 
     if (is.null(data) || nrow(data) == 0) {
       result$error <- "Failed to fetch any stock data"
@@ -517,7 +541,7 @@ fetch_historical_range_data <- function(tickers, from_date, to_date) {
 #' @param target_date Date to calculate daily movers for
 #' @return tibble matching fetch_stock_data output format
 fetch_historical_daily_data <- function(tickers, target_date) {
-  from_date <- target_date - 14
+  from_date <- target_date - 45  # enough for 20 prior sessions
   hist_data <- fetch_historical_range_data(tickers, from_date, target_date)
   if (is.null(hist_data)) return(NULL)
 
@@ -525,6 +549,7 @@ fetch_historical_daily_data <- function(tickers, target_date) {
     group_by(ticker) %>%
     arrange(date) %>%
     filter(date <= target_date) %>%
+    mutate(avg_volume_prior = avg_volume_before(pick(date, volume), max(date))) %>%
     slice_tail(n = 2) %>%
     filter(n() >= 2) %>%
     summarise(
@@ -534,8 +559,8 @@ fetch_historical_daily_data <- function(tickers, target_date) {
       change_pct = ((last(close) - first(close)) / first(close)) * 100,
       prev_close = first(close),
       volume = last(volume),
-      avg_volume = mean(volume),
-      volume_change_pct = ((last(volume) - first(volume)) / first(volume)) * 100,
+      avg_volume = first(avg_volume_prior),
+      volume_change_pct = volume_change_vs_avg(volume, avg_volume),
       day_low = last(low),
       day_high = last(high),
       volatility = ((last(high) - last(low)) / last(close)) * 100,
@@ -555,16 +580,22 @@ fetch_historical_daily_data <- function(tickers, target_date) {
 #' @param tickers Vector of ticker symbols
 #' @param end_date End date of the 7-day window
 #' @return tibble matching fetch_stock_data output format
-fetch_historical_weekly_data <- function(tickers, end_date) {
-  start_date <- end_date - 7
-  from_date <- start_date - 7
+# "Week" = the last 5 trading sessions ending on end_date, measured against
+# the close of the session before them. A calendar window (end_date - 7)
+# changed its reference day at midnight and over weekends, which flipped
+# colours while prices stood still.
+fetch_historical_weekly_data <- function(tickers, end_date, sessions = 5) {
+  from_date <- end_date - 45  # 6 sessions for the window + 20 prior for volume
   hist_data <- fetch_historical_range_data(tickers, from_date, end_date)
   if (is.null(hist_data)) return(NULL)
 
   hist_data %>%
     group_by(ticker) %>%
     arrange(date) %>%
-    filter(date >= start_date, date <= end_date) %>%
+    filter(date <= end_date) %>%
+    mutate(week_start = nth(date, max(n() - sessions, 1)),
+           avg_volume_prior = avg_volume_before(pick(date, volume), week_start)) %>%
+    slice_tail(n = sessions + 1) %>%
     filter(n() >= 2) %>%
     summarise(
       company_name = ticker[1],
@@ -572,9 +603,9 @@ fetch_historical_weekly_data <- function(tickers, end_date) {
       change = last(close) - first(close),
       change_pct = ((last(close) - first(close)) / first(close)) * 100,
       prev_close = first(close),
-      volume = mean(volume),
-      avg_volume = mean(volume),
-      volume_change_pct = 0,
+      volume = mean(volume[-1]),                 # mean daily volume of the 5 sessions
+      avg_volume = first(avg_volume_prior),      # mean of the 20 sessions before them
+      volume_change_pct = volume_change_vs_avg(volume, avg_volume),  # uses the two columns above
       day_low = min(low),
       day_high = max(high),
       volatility = ((max(high) - min(low)) / last(close)) * 100,
@@ -589,16 +620,42 @@ fetch_historical_weekly_data <- function(tickers, end_date) {
     )
 }
 
-#' Fetch historical data for technical analysis (last 30 days)
+#' Fetch historical data for technical analysis (default 180 calendar days)
+#'
+#' 180 days (~125 sessions) lets EMA26/MACD/Bollinger converge.
 #'
 #' @param ticker Stock ticker symbol
+#' @param days Calendar days of history to pull (default 180)
 #' @return tibble with historical prices
-fetch_historical_data <- function(ticker) {
+# Fetch history for many tickers once and return a named list keyed by ticker.
+# Everything downstream (predictions, charts) reads from this list instead of
+# hitting Yahoo again.
+HISTORY_CACHE <- "data/history_cache.rds"
+HISTORY_CACHE_HOURS <- 6
+
+fetch_history_for_tickers <- function(tickers, days = 180, force_refresh = FALSE) {
+  # Disk cache so an app restart mid-day does not refetch 15 tickers.
+  if (!force_refresh && file.exists(HISTORY_CACHE)) {
+    cached <- readRDS(HISTORY_CACHE)
+    age_h <- as.numeric(difftime(Sys.time(), cached$fetched_at, units = "hours"))
+    if (age_h < HISTORY_CACHE_HOURS && setequal(names(cached$history), tickers)) {
+      message(sprintf("Using history cache (%.1f h old)", age_h))
+      return(cached$history)
+    }
+  }
+  out <- map(tickers, fetch_historical_data, days = days)
+  names(out) <- tickers
+  dir.create(dirname(HISTORY_CACHE), showWarnings = FALSE, recursive = TRUE)
+  saveRDS(list(history = out, fetched_at = Sys.time()), HISTORY_CACHE)
+  out
+}
+
+fetch_historical_data <- function(ticker, days = 180) {
   tryCatch({
     # Use quantmod to get historical data
     suppressWarnings({
       data <- getSymbols(ticker, src = "yahoo", auto.assign = FALSE,
-                        from = Sys.Date() - 30, to = Sys.Date())
+                        from = Sys.Date() - days, to = Sys.Date())
     })
 
     if (is.null(data) || nrow(data) == 0) {

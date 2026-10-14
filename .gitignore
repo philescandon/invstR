@@ -26,3 +26,4 @@ rsconnect/
 !data/.gitkeep
 !data/archive/.gitkeep
 !www/.gitkeep
+.gstack/

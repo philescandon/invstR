@@ -48,7 +48,7 @@ plot_market_overview <- function(movers_data) {
       showlegend = FALSE,
       hovermode = "closest"
     ) %>%
-    config(displayModeBar = FALSE)
+    plotly::config(displayModeBar = FALSE)
 }
 
 #' Create volume vs price change scatter plot
@@ -101,7 +101,7 @@ plot_volume_vs_price <- function(movers_data) {
       showlegend = FALSE,
       hovermode = "closest"
     ) %>%
-    config(displayModeBar = TRUE, modeBarButtonsToRemove = c("select2d", "lasso2d"))
+    plotly::config(displayModeBar = TRUE, modeBarButtonsToRemove = c("select2d", "lasso2d"))
 }
 
 #' Create movers table with DT
@@ -173,8 +173,9 @@ create_movers_table <- function(movers_data, predictions = NULL) {
   ) %>%
     formatStyle(
       'Change %',
+      # Neutral band: tiny moves are not coloured (see NEUTRAL_BAND_PCT)
       backgroundColor = styleInterval(
-        c(-0.01, 0.01),
+        c(-NEUTRAL_BAND_PCT, NEUTRAL_BAND_PCT),
         c('#FFCDD2', '#FFFFFF', '#C8E6C9')
       )
     ) %>%
@@ -425,9 +426,11 @@ create_news_list_ui <- function(news_data) {
 #'
 #' @param ticker Stock ticker
 #' @return plotly object
-plot_price_history <- function(ticker) {
+plot_price_history <- function(ticker, historical = NULL) {
 
-  historical <- fetch_historical_data(ticker)
+  # Reuse the 180-day history fetched at refresh; keep the last 30 days.
+  if (is.null(historical)) historical <- fetch_historical_data(ticker, days = 30)
+  historical <- historical %>% filter(date >= Sys.Date() - 30)
 
   if (is.null(historical) || nrow(historical) == 0) {
     return(plotly_empty())
@@ -450,34 +453,41 @@ plot_price_history <- function(ticker) {
       yaxis = list(title = "Price ($)"),
       hovermode = "x unified"
     ) %>%
-    config(displayModeBar = TRUE)
+    plotly::config(displayModeBar = TRUE)
 }
 
 #' Create 7-day price line chart for Top Mover detail pages
 #'
 #' @param ticker Stock ticker symbol
 #' @return plotly object
-plot_7day_price_history <- function(ticker) {
+# Colour dead band: moves inside +/- this % are shown grey, not green/red.
+# A 27-cent move on a $183 stock is noise, not a signal.
+NEUTRAL_BAND_PCT <- 0.5
 
-  historical <- fetch_historical_data(ticker)
+#' Colour for a percent change with a neutral band
+direction_color <- function(change_pct, band = NEUTRAL_BAND_PCT) {
+  if (is.na(change_pct) || abs(change_pct) <= band) "#9E9E9E"
+  else if (change_pct > 0) "#00C853" else "#D32F2F"
+}
 
-  if (is.null(historical) || nrow(historical) == 0) {
-    return(plotly_empty())
-  }
+#' One-trading-week chart: the last 5 sessions plus the session before them
+#' as the reference close. A fixed count of sessions means the window does
+#' not jump at midnight or over weekends the way a 7-calendar-day window did.
+plot_7day_price_history <- function(ticker, historical = NULL, sessions = 5) {
 
-  recent <- historical %>%
-    filter(date >= Sys.Date() - 7) %>%
-    arrange(date)
+  if (is.null(historical)) historical <- fetch_historical_data(ticker, days = 30)
+  if (is.null(historical) || nrow(historical) == 0) return(plotly_empty())
 
-  if (nrow(recent) == 0) {
-    return(plotly_empty())
-  }
+  # Reference close + 5 sessions = 6 bars. The first bar is the comparison point.
+  recent <- historical %>% arrange(date) %>% tail(sessions + 1)
+  if (nrow(recent) < 2) return(plotly_empty())
 
-  # Color based on overall direction
-  start_price <- first(recent$close)
+  ref_price <- first(recent$close)
+  ref_date <- first(recent$date)
   end_price <- last(recent$close)
-  line_color <- if (end_price >= start_price) "#00C853" else "#D32F2F"
-  fill_color <- if (end_price >= start_price) "rgba(0,200,83,0.1)" else "rgba(211,47,47,0.1)"
+  change_pct <- 100 * (end_price / ref_price - 1)
+  line_color <- direction_color(change_pct)
+  fill_color <- sprintf("rgba(%s,0.12)", paste(col2rgb(line_color), collapse = ","))
 
   plot_ly(
     data = recent,
@@ -497,21 +507,29 @@ plot_7day_price_history <- function(ticker) {
     hoverinfo = "text"
   ) %>%
     layout(
-      title = paste("Last 7 Days -", ticker),
+      title = list(text = sprintf(
+        "%s - last %d sessions: %+.2f%% vs %s close of $%.2f",
+        ticker, sessions, change_pct, format(ref_date, "%b %d"), ref_price
+      ), font = list(size = 14)),
       xaxis = list(title = "", tickformat = "%b %d"),
       yaxis = list(title = "Price ($)"),
-      hovermode = "x unified"
+      hovermode = "x unified",
+      shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1,
+                         y0 = ref_price, y1 = ref_price,
+                         line = list(color = "#757575", dash = "dot", width = 1)))
     ) %>%
-    config(displayModeBar = FALSE)
+    plotly::config(displayModeBar = FALSE)
 }
 
 #' Create volume chart
 #'
 #' @param ticker Stock ticker
 #' @return plotly object
-plot_volume_history <- function(ticker) {
+plot_volume_history <- function(ticker, historical = NULL) {
 
-  historical <- fetch_historical_data(ticker)
+  # Reuse the 180-day history fetched at refresh; keep the last 30 days.
+  if (is.null(historical)) historical <- fetch_historical_data(ticker, days = 30)
+  historical <- historical %>% filter(date >= Sys.Date() - 30)
 
   if (is.null(historical) || nrow(historical) == 0) {
     return(plotly_empty())
@@ -530,7 +548,7 @@ plot_volume_history <- function(ticker) {
       yaxis = list(title = "Volume"),
       hovermode = "x unified"
     ) %>%
-    config(displayModeBar = FALSE)
+    plotly::config(displayModeBar = FALSE)
 }
 
 #' Helper function to create empty plotly chart

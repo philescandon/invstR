@@ -2,6 +2,10 @@
 
 A comprehensive R Shiny application for tracking market movements in tech, AI, and defense sectors.
 
+## Market Risk tab (added 2026-10-14)
+
+Macro crash-risk gauge built from FRED and Yahoo data. Ten indicators in two layers (fast "stress", slow "fragility"), scored against fixed thresholds, with an empirical probability of a 20%+ S&P 500 drawdown in the next 12 months computed from 1960-present history. Method and limits: `docs/REGIME_METHOD.md`. Hand-sourced context the app cannot fetch (CAPE, margin debt, concentration): `docs/MARKET_CONTEXT.md`. Open issues: `todo.md`.
+
 ## Features
 
 - **Real-time Market Tracking**: Monitor 15 key stocks across tech, AI, and defense sectors

@@ -1,0 +1,26 @@
+# todo.md
+
+Open items from the 2026-10-14 accuracy audit. Fixed items are in git history.
+
+## Accuracy
+- [ ] movers_calculator.R:28 - price_score is relative to the day's biggest mover, so a 0.5% move can score 100 on a quiet day. Scale against a fixed threshold (e.g. abs(change_pct)/5*100, capped).
+- [ ] movers_calculator.R:15 - 0.4/0.3/0.3 weights are arbitrary; volatility (day range) and |change_pct| are collinear, double-counting price movement.
+- [x] Volume change unified: session volume vs prior-20-session mean, intraday pro-rated by elapsed session (2026-10-14).
+- [ ] data_scraper.R - live / daily-archive / weekly modes still define volatility differently (day range vs week range); volume is now consistent.
+- [ ] news_scraper.R:478 - keyword sentiment uses substring match ("low" in "allow"). Use word boundaries or tidytext + Loughran-McDonald lexicon.
+- [x] Archive now written on every weekday refresh; 180-day history cached 6h on disk; archived dates listed under the date picker (2026-10-14).
+- [ ] data_scraper.R:189 - stale stock_cache.rds served with no age warning on fetch failure.
+- [ ] is_trading_day() ignores NYSE holidays (use timeDate::holidayNYSE).
+- [ ] Google News scraper fails with "cannot open the connection"; Yahoo news often returns 0 items. Consider dropping to one reliable RSS source.
+
+## Market Risk tab
+- [ ] Add FINRA margin debt (manual CSV import; not on FRED).
+- [ ] Add Shiller CAPE (Shiller's Yale xls, monthly).
+- [ ] Block-bootstrap confidence intervals on bucket probabilities (overlapping 12-month windows).
+- [x] Bond market: MOVE, IG OAS, real yields, fed funds change added 2026-10-14.
+- [ ] Alert when stress_score crosses 30 while fragility >= 50.
+
+## Cleanup
+- [ ] Dead code: get_top_movers, compare_to_previous, generate_market_assessment, summarize_market, list_archive_dates, plot_volume_history.
+- [x] History fetched once per refresh (fetch_history_for_tickers) and reused by all methods and charts. 2026-10-14.
+- [ ] `forecast` package is listed in docs but not used or installed.

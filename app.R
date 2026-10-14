@@ -17,6 +17,7 @@ source("R/news_scraper.R")
 source("R/movers_calculator.R")
 source("R/predictions.R")
 source("R/visualizations.R")
+source("R/market_regime.R")
 
 # Define default ticker list
 DEFAULT_TICKERS <- c(
@@ -83,7 +84,7 @@ ui <- page_navbar(
             radioButtons(
               "view_mode",
               "View Mode:",
-              choices = c("Day" = "day", "Week (Rolling 7 days)" = "week"),
+              choices = c("Day" = "day", "Week (last 5 sessions)" = "week"),
               selected = "day",
               inline = TRUE
             )
@@ -106,7 +107,8 @@ ui <- page_navbar(
               textOutput("date_range_label")
             )
           )
-        )
+        ),
+        uiOutput("archive_dates")
       ),
 
       # Main content area
@@ -144,6 +146,46 @@ ui <- page_navbar(
     title = "Top Mover #3",
     id = "mover3_tab",
     uiOutput("mover3_content")
+  ),
+
+  # Market Risk Tab - macro regime, crash probability, positioning guidance
+  # Plain divs instead of bslib cards: cards inside page_navbar are
+  # html-fill-containers and clip tall content (tables, charts) to a fixed box.
+  nav_panel(
+    title = "Market Risk",
+    div(
+      class = "container-fluid py-3",
+      style = "max-width: 1400px;",
+      div(id = "risk_loading", class = "alert alert-info",
+          "Loading macro data. The first open takes about a minute while 20 series are pulled from FRED and Yahoo. Later opens use a 6-hour cache."),
+      layout_columns(
+        col_widths = c(3, 3, 3, 3),
+        value_box(title = "Composite risk", value = textOutput("risk_composite"), theme = "secondary"),
+        value_box(title = "Stress (fast)", value = textOutput("risk_stress"), theme = "danger"),
+        value_box(title = "Fragility (slow)", value = textOutput("risk_fragility"), theme = "warning"),
+        value_box(title = "P(20%+ drop, next 12 mo)", value = textOutput("risk_prob"), theme = "dark")
+      ),
+      h4("What the indicators say right now", class = "mt-4"),
+      DTOutput("risk_table"),
+      p(class = "text-muted small mt-2", textOutput("risk_asof")),
+      fluidRow(
+        column(
+          6,
+          h4("Historical frequency by risk bucket", class = "mt-4"),
+          DTOutput("risk_bucket_table"),
+          p(class = "small mt-2", "Probability = share of months in each bucket that were followed by a 20%+ S&P 500 decline within 12 months.")
+        ),
+        column(
+          6,
+          h4("Positioning guidance", class = "mt-4"),
+          uiOutput("risk_guidance")
+        )
+      ),
+      h4("Risk score history (1960 to today)", class = "mt-4"),
+      plotlyOutput("risk_history_plot", height = "600px"),
+      h4("Method and limits", class = "mt-4"),
+      HTML(commonmark::markdown_html(readLines("docs/REGIME_METHOD.md", warn = FALSE)))
+    )
   ),
 
   # About Tab
@@ -191,24 +233,48 @@ server <- function(input, output, session) {
   # Reactive values to store data
   rv <- reactiveValues(
     stock_data = NULL,
+    history = NULL,      # named list of 180-day OHLCV per ticker, fetched once per refresh
     news_data = NULL,
     movers_data = NULL,
     predictions = NULL,
     last_update = NULL,
-    errors = character()
+    errors = character(),
+    archive_version = 0   # bumped after each archive write so the dates list refreshes
   )
 
+  # Dates with archived snapshots, shown under the date picker
+  output$archive_dates <- renderUI({
+    rv$archive_version
+    dates <- list_archive_dates()
+    if (nrow(dates) == 0) {
+      return(p(class = "text-muted small", "No archived days yet. A snapshot is saved on every weekday refresh."))
+    }
+    recent <- dates %>% arrange(desc(date)) %>% head(10)
+    labels <- map_chr(seq_len(nrow(recent)), function(i) {
+      paste0(format(recent$date[i], "%b %d"), if (recent$has_news[i]) " (news)" else "")
+    })
+    p(class = "small",
+      strong(sprintf("Archived days (%d): ", nrow(dates))),
+      paste(labels, collapse = ", "),
+      if (nrow(dates) > 10) " ...")
+  })
+
   # Function to fetch and process all data
-  # archive_snapshot: if TRUE, saves timestamped copies to data/archive/
-  fetch_all_data <- function(force_refresh = FALSE, archive_snapshot = FALSE) {
+  # Archives a snapshot to data/archive/ on every weekday refresh
+  fetch_all_data <- function(force_refresh = FALSE) {
     withProgress(message = 'Fetching market data...', value = 0, {
 
       # Clear previous errors
       rv$errors <- character()
 
+      # Price history first: quotes use it for average volume, predictions
+      # and charts use it after. One fetch per ticker per refresh.
+      incProgress(0.1, detail = "Fetching price history...")
+      rv$history <- fetch_history_for_tickers(DEFAULT_TICKERS, force_refresh = force_refresh)
+
       # Fetch stock data
-      incProgress(0.2, detail = "Getting stock prices...")
-      stock_result <- safely_fetch_stock_data(DEFAULT_TICKERS)
+      incProgress(0.1, detail = "Getting stock prices...")
+      stock_result <- safely_fetch_stock_data(DEFAULT_TICKERS, history = rv$history)
       rv$stock_data <- stock_result$data
       if (!is.null(stock_result$error)) {
         rv$errors <- c(rv$errors, stock_result$error)
@@ -231,19 +297,16 @@ server <- function(input, output, session) {
         )
       }
 
-      # Generate predictions
-      incProgress(0.2, detail = "Generating predictions...")
-      if (!is.null(rv$stock_data)) {
-        rv$predictions <- generate_predictions(
-          rv$stock_data,
-          method = input$prediction_method
-        )
-      }
+      incProgress(0.2, detail = "Preparing predictions...")
 
-      # Auto-archive if requested (weekdays only)
-      if (archive_snapshot && is_trading_day()) {
-        incProgress(0, detail = "Archiving daily snapshot...")
+      # Archive on every refresh (weekdays). Same-day refreshes overwrite the
+      # day's file, so the archive always holds the latest snapshot for each
+      # day the app was open. News cannot be re-fetched later, so this is the
+      # only way to keep it.
+      if (is_trading_day()) {
+        incProgress(0, detail = "Archiving snapshot...")
         archive_daily_snapshot(rv$stock_data, rv$news_data)
+        rv$archive_version <- rv$archive_version + 1
       }
 
       incProgress(0.2, detail = "Done!")
@@ -251,9 +314,22 @@ server <- function(input, output, session) {
     })
   }
 
-  # Initial data load (uses cache if available)
-  observe({
+  # Initial data load (uses cache if available). once = TRUE so that nothing
+  # read inside fetch_all_data can re-trigger the whole pipeline.
+  observeEvent(TRUE, {
     fetch_all_data(force_refresh = FALSE)
+  }, once = TRUE)
+
+  # Predictions are a pure recompute over cached data. Changing the method
+  # dropdown re-runs this and nothing else; no network calls.
+  observe({
+    req(rv$stock_data, rv$history)
+    rv$predictions <- generate_predictions(
+      rv$stock_data,
+      method = input$prediction_method,
+      news_by_ticker = rv$news_data,
+      history = rv$history
+    )
   })
 
   # Manual refresh handler (always fetches fresh data)
@@ -278,9 +354,7 @@ server <- function(input, output, session) {
         # Only refresh if last update was more than 5 minutes ago
         if (is.null(rv$last_update) ||
             difftime(Sys.time(), rv$last_update, units = "mins") > 5) {
-          # Archive snapshot at the 6 PM close refresh (weekdays only)
-          is_close_refresh <- (refresh_time == "18:00:00")
-          fetch_all_data(force_refresh = FALSE, archive_snapshot = is_close_refresh)
+          fetch_all_data(force_refresh = FALSE)
         }
       }
     }
@@ -427,7 +501,8 @@ server <- function(input, output, session) {
     if (is.null(sel_date)) return("")
 
     if (mode == "week") {
-      paste0("Showing: ", format(sel_date - 7, "%b %d"), " to ", format(sel_date, "%b %d, %Y"))
+      paste0("Showing: last 5 sessions ending ", format(sel_date, "%b %d, %Y"),
+             " vs the close before them")
     } else {
       paste0("Showing: ", format(sel_date, "%b %d, %Y"))
     }
@@ -518,13 +593,13 @@ server <- function(input, output, session) {
         # 30-day candlestick chart
         output_name <- paste0("chart_", ticker, "_", rank)
         output[[output_name]] <- renderPlotly({
-          plot_price_history(ticker)
+          plot_price_history(ticker, rv$history[[ticker]])
         })
 
         # 7-day line chart
         output_name_7day <- paste0("chart_7day_", ticker, "_", rank)
         output[[output_name_7day]] <- renderPlotly({
-          plot_7day_price_history(ticker)
+          plot_7day_price_history(ticker, rv$history[[ticker]])
         })
       })
     }
@@ -540,6 +615,68 @@ server <- function(input, output, session) {
       )
     }
   })
+
+  # ---- Market Risk tab ----------------------------------------------------
+  # Loaded once per session (6h disk cache). Independent of the ticker data.
+  regime <- reactive({
+    withProgress(message = "Loading macro risk data...", value = 0.5, {
+      inputs <- load_regime_inputs()
+      bt <- backtest_regime(inputs)
+      list(bt = bt, cur = current_regime(bt))
+    })
+  })
+
+  observe({
+    regime()
+    removeUI(selector = "#risk_loading")
+  })
+
+  output$risk_composite <- renderText({
+    cur <- regime()$cur
+    sprintf("%.0f / 100  (%s)", cur$composite, cur$bucket)
+  })
+  output$risk_stress <- renderText(sprintf("%.0f / 100", regime()$cur$stress_score))
+  output$risk_fragility <- renderText(sprintf("%.0f / 100", regime()$cur$fragility_score))
+  output$risk_prob <- renderText({
+    cur <- regime()$cur
+    sprintf("%.0f%%  (base rate %.0f%%)", 100 * cur$p_crash, 100 * cur$base_rate)
+  })
+  output$risk_asof <- renderText({
+    cur <- regime()$cur
+    sprintf("Indicator month: %s. Fragility-only view: %.0f%% of the %d historical months with fragility this high were followed by a 20%%+ drop (small sample; treat as directional).",
+            format(cur$as_of, "%b %Y"), 100 * cur$p_crash_fragility, cur$n_fragility)
+  })
+  output$risk_table <- renderDT({
+    tbl <- regime()$cur$table
+    datatable(tbl, rownames = FALSE, options = list(dom = "t", paging = FALSE, ordering = FALSE)) %>%
+      formatStyle("Score", target = "row",
+                  backgroundColor = styleEqual(c(0, 1, 2), c("#eafaf1", "#fef9e7", "#fdedec")))
+  })
+  output$risk_bucket_table <- renderDT({
+    bt <- regime()$bt
+    tbl <- bt$by_bucket %>%
+      transmute(Bucket = bucket, Months = n_months, `Crashes followed` = n_crash,
+                Probability = sprintf("%.0f%%", 100 * p_crash))
+    caption <- sprintf("Base rate: %.0f%% of all %d months, %s to %s.",
+                       100 * bt$base_rate, bt$n_months,
+                       format(bt$sample_start, "%b %Y"), format(bt$sample_end, "%b %Y"))
+    datatable(tbl, rownames = FALSE, caption = caption,
+              options = list(dom = "t", paging = FALSE, ordering = FALSE))
+  })
+  output$risk_guidance <- renderUI({
+    cur <- regime()$cur
+    tagList(
+      h5(sprintf("Bucket: %s", cur$bucket)),
+      tags$ul(lapply(regime_guidance(cur$bucket), tags$li)),
+      if (cur$fragility_score >= 50 && cur$stress_score < 20) {
+        p(class = "text-warning",
+          strong("Note: "), "fragility is high while stress is low. This is the 1999 and 2021 pattern: ",
+          "the market can keep rising for months, but the eventual decline tends to be deep. ",
+          "Protect against depth (size, leverage, concentration), not timing.")
+      }
+    )
+  })
+  output$risk_history_plot <- renderPlotly(plot_regime_history(regime()$bt))
 }
 
 # Run the application
