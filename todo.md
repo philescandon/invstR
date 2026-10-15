@@ -19,6 +19,9 @@ Open items from the 2026-10-14 accuracy audit. Fixed items are in git history.
 - [ ] Block-bootstrap confidence intervals on bucket probabilities (overlapping 12-month windows).
 - [x] Bond market: MOVE, IG OAS, real yields, fed funds change added 2026-10-14.
 - [ ] Alert when stress_score crosses 30 while fragility >= 50.
+- [x] HY OAS proxy (Baa-10y scaled) for pre-2023 months; stress/fragility lines visible by default; 10% correction bands (2026-10-15).
+- [ ] IG OAS still has only ~3 years of history (FRED). Candidate proxy: AAA10Y or BAA-AAA.
+- [ ] Composite is an equal-weight mean over 16 indicators; consider max(stress, fragility) or a weighted form so a one-layer extreme is not averaged away.
 
 ## Cleanup
 - [ ] Dead code: get_top_movers, compare_to_previous, generate_market_assessment, summarize_market, list_archive_dates, plot_volume_history.
