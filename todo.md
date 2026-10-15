@@ -8,6 +8,7 @@ Open items from the 2026-10-14 accuracy audit. Fixed items are in git history.
 - [x] Volume change unified: session volume vs prior-20-session mean, intraday pro-rated by elapsed session (2026-10-14).
 - [ ] data_scraper.R - live / daily-archive / weekly modes still define volatility differently (day range vs week range); volume is now consistent.
 - [ ] news_scraper.R:478 - keyword sentiment uses substring match ("low" in "allow"). Use word boundaries or tidytext + Loughran-McDonald lexicon.
+- [x] Refresh: one batched quote call, fundamentals (market cap, dividends, splits) cached 24h, history cache updated incrementally from the last cached session. Manual refresh 60s -> 10s warm (2026-10-15).
 - [x] Archive now written on every weekday refresh; 180-day history cached 6h on disk; archived dates listed under the date picker (2026-10-14).
 - [ ] data_scraper.R:189 - stale stock_cache.rds served with no age warning on fetch failure.
 - [ ] is_trading_day() ignores NYSE holidays (use timeDate::holidayNYSE).

@@ -38,12 +38,12 @@ volume_change_vs_avg <- function(volume, avg_volume, fraction = 1) {
   (volume / (avg_volume * fraction) - 1) * 100
 }
 
-fetch_single_ticker <- function(ticker, history = NULL) {
+fetch_single_ticker <- function(ticker, history = NULL, quote_row = NULL, fundamentals = NULL) {
   tryCatch({
-    # Use quantmod to get quote data
-    suppressWarnings({
-      quote_data <- getQuote(ticker, src = "yahoo")
-    })
+    # fetch_stock_data() supplies quote_row from one batched getQuote() call.
+    # A direct call is kept so a bare ticker still works.
+    quote_data <- quote_row
+    if (is.null(quote_data)) suppressWarnings(quote_data <- getQuote(ticker, src = "yahoo"))
 
     if (is.null(quote_data) || nrow(quote_data) == 0) {
       return(NULL)
@@ -91,56 +91,15 @@ fetch_single_ticker <- function(ticker, history = NULL) {
       volume, avg_volume, if (session_live) session_fraction() else 1
     )
 
-    # Get market cap (approximate from Yahoo if available)
-    market_cap <- tryCatch({
-      url <- paste0("https://finance.yahoo.com/quote/", ticker)
-      page <- read_html(url)
-      mc <- page %>%
-        html_nodes('[data-test="MARKET_CAP-value"]') %>%
-        html_text() %>%
-        first()
-      if (length(mc) == 0 || is.na(mc)) NA else mc
-    }, error = function(e) {
-      NA
-    })
-
-    # Get dividend data (last 12 months)
-    dividend_data <- tryCatch({
-      suppressWarnings({
-        divs <- getDividends(ticker, from = Sys.Date() - 365, to = Sys.Date())
-      })
-      if (!is.null(divs) && length(divs) > 0) {
-        annual_dividend <- sum(divs)
-        div_yield <- if (price > 0) (annual_dividend / price) * 100 else 0
-        list(
-          annual_dividend = annual_dividend,
-          dividend_yield = div_yield,
-          last_dividend_date = as.character(tail(index(divs), 1))
-        )
-      } else {
-        list(annual_dividend = 0, dividend_yield = 0, last_dividend_date = NA)
-      }
-    }, error = function(e) {
-      list(annual_dividend = 0, dividend_yield = 0, last_dividend_date = NA)
-    })
-
-    # Get stock split history (last 2 years)
-    split_data <- tryCatch({
-      suppressWarnings({
-        splits <- getSplits(ticker, from = Sys.Date() - 730, to = Sys.Date())
-      })
-      if (!is.null(splits) && length(splits) > 0) {
-        latest_split <- tail(splits, 1)
-        list(
-          last_split_date = as.character(index(latest_split)),
-          split_ratio = as.character(latest_split[1])
-        )
-      } else {
-        list(last_split_date = NA, split_ratio = NA)
-      }
-    }, error = function(e) {
-      list(last_split_date = NA, split_ratio = NA)
-    })
+    # Market cap, dividends and splits change rarely, so they come from a
+    # 24-hour disk cache (fundamentals_for_tickers) instead of three network
+    # calls per ticker per refresh.
+    f <- fundamentals
+    if (is.null(f)) f <- fetch_fundamentals(ticker)
+    market_cap <- f$market_cap
+    dividend_data <- f$dividend
+    dividend_data$dividend_yield <- if (!is.na(price) && price > 0) dividend_data$annual_dividend / price * 100 else 0
+    split_data <- f$split
 
     # Return as tibble
     tibble(
@@ -173,15 +132,67 @@ fetch_single_ticker <- function(ticker, history = NULL) {
   })
 }
 
+# ---- Fundamentals (slow-changing, cached 24h) --------------------------------
+FUNDAMENTALS_CACHE <- "data/fundamentals_cache.rds"
+FUNDAMENTALS_CACHE_HOURS <- 24
+
+# Market cap from the quote page, dividends over the last year, latest split.
+fetch_fundamentals <- function(ticker) {
+  market_cap <- tryCatch({
+    page <- read_html(paste0("https://finance.yahoo.com/quote/", ticker))
+    mc <- page %>% html_nodes('fin-streamer[data-field="marketCap"]') %>% html_text() %>% first()
+    if (length(mc) == 0 || is.na(mc) || mc == "") "N/A" else mc
+  }, error = function(e) "N/A")
+
+  dividend <- tryCatch({
+    divs <- suppressWarnings(getDividends(ticker, from = Sys.Date() - 365, to = Sys.Date()))
+    if (!is.null(divs) && length(divs) > 0) {
+      list(annual_dividend = sum(divs), dividend_yield = 0,
+           last_dividend_date = as.character(tail(index(divs), 1)))
+    } else list(annual_dividend = 0, dividend_yield = 0, last_dividend_date = NA)
+  }, error = function(e) list(annual_dividend = 0, dividend_yield = 0, last_dividend_date = NA))
+
+  split <- tryCatch({
+    splits <- suppressWarnings(getSplits(ticker, from = Sys.Date() - 730, to = Sys.Date()))
+    if (!is.null(splits) && length(splits) > 0) {
+      latest <- tail(splits, 1)
+      list(last_split_date = as.character(index(latest)), split_ratio = as.character(latest[1]))
+    } else list(last_split_date = NA, split_ratio = NA)
+  }, error = function(e) list(last_split_date = NA, split_ratio = NA))
+
+  list(market_cap = market_cap, dividend = dividend, split = split)
+}
+
+# Named list of fundamentals per ticker, refreshed once a day per ticker.
+fundamentals_for_tickers <- function(tickers, force_refresh = FALSE) {
+  cached <- if (!force_refresh && file.exists(FUNDAMENTALS_CACHE)) readRDS(FUNDAMENTALS_CACHE) else list()
+  fresh_enough <- function(entry) {
+    !is.null(entry) &&
+      as.numeric(difftime(Sys.time(), entry$fetched_at, units = "hours")) < FUNDAMENTALS_CACHE_HOURS
+  }
+  out <- map(tickers, function(t) {
+    if (fresh_enough(cached[[t]])) return(cached[[t]])
+    c(fetch_fundamentals(t), list(fetched_at = Sys.time()))
+  })
+  names(out) <- tickers
+  dir.create(dirname(FUNDAMENTALS_CACHE), showWarnings = FALSE, recursive = TRUE)
+  saveRDS(modifyList(cached, out), FUNDAMENTALS_CACHE)
+  out
+}
+
 #' Fetch stock data for multiple tickers
 #'
 #' @param tickers Vector of ticker symbols
 #' @return tibble with combined stock data
 fetch_stock_data <- function(tickers, history = NULL) {
-  # Add small delay between requests to be respectful
+  # One getQuote() call covers every ticker (about 1s for 15) instead of a
+  # call plus a sleep per ticker. Fundamentals come from the daily cache.
+  quotes <- tryCatch(suppressWarnings(getQuote(tickers, src = "yahoo")), error = function(e) NULL)
+  fundamentals <- fundamentals_for_tickers(tickers)
   results <- map(tickers, function(ticker) {
-    Sys.sleep(0.5)  # 500ms delay between requests
-    fetch_single_ticker(ticker, history = history[[ticker]])
+    row <- if (!is.null(quotes) && ticker %in% rownames(quotes)) quotes[ticker, , drop = FALSE] else NULL
+    fetch_single_ticker(ticker, history = history[[ticker]], quote_row = row,
+                        fundamentals = fundamentals[[ticker]])
   })
 
   # Combine results, filtering out NULLs
@@ -643,19 +654,36 @@ fetch_history_for_tickers <- function(tickers, days = 180, force_refresh = FALSE
       return(cached$history)
     }
   }
-  out <- map(tickers, fetch_historical_data, days = days)
+  # Incremental update: when the cache has aged out, fetch only from the last
+  # cached session forward (that day is re-fetched in case it was a partial
+  # intraday bar), append, and drop rows older than the window. A ticker with
+  # no cached rows gets the full window.
+  old <- if (!force_refresh && file.exists(HISTORY_CACHE)) readRDS(HISTORY_CACHE)$history else list()
+  window_start <- Sys.Date() - days
+  out <- map(tickers, function(t) {
+    prev <- old[[t]]
+    if (is.null(prev) || nrow(prev) == 0) return(fetch_historical_data(t, days = days))
+    last_day <- max(prev$date)
+    new_rows <- fetch_historical_data(t, from = last_day)
+    if (is.null(new_rows)) return(prev)   # Yahoo failed: keep what we have
+    bind_rows(filter(prev, date < last_day), new_rows) %>%
+      filter(date >= window_start) %>%
+      arrange(date)
+  })
   names(out) <- tickers
   dir.create(dirname(HISTORY_CACHE), showWarnings = FALSE, recursive = TRUE)
   saveRDS(list(history = out, fetched_at = Sys.time()), HISTORY_CACHE)
   out
 }
 
-fetch_historical_data <- function(ticker, days = 180) {
+# Daily bars from Yahoo. `from` overrides the days window (used for the
+# incremental cache update).
+fetch_historical_data <- function(ticker, days = 180, from = NULL) {
   tryCatch({
-    # Use quantmod to get historical data
+    if (is.null(from)) from <- Sys.Date() - days
     suppressWarnings({
       data <- getSymbols(ticker, src = "yahoo", auto.assign = FALSE,
-                        from = Sys.Date() - days, to = Sys.Date())
+                        from = from, to = Sys.Date())
     })
 
     if (is.null(data) || nrow(data) == 0) {
