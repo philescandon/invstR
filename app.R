@@ -181,6 +181,9 @@ ui <- page_navbar(
           uiOutput("risk_guidance")
         )
       ),
+      h4("Market headlines", class = "mt-4"),
+      p(class = "text-muted small", "Yahoo Finance news feed, pulled through the logged-in browser session on each refresh."),
+      uiOutput("market_headlines"),
       h4("Risk score history (1960 to today)", class = "mt-4"),
       plotlyOutput("risk_history_plot", height = "600px"),
       h4("Method and limits", class = "mt-4"),
@@ -629,6 +632,26 @@ server <- function(input, output, session) {
   observe({
     regime()
     removeUI(selector = "#risk_loading")
+  })
+
+  # Front-page headlines come back from safely_fetch_news() under "MARKET".
+  output$market_headlines <- renderUI({
+    news <- rv$news_data[["MARKET"]]
+    if (is.null(news) || nrow(news) == 0) {
+      return(p(class = "text-muted", "No market headlines yet. Refresh data, or run /setup-browser-cookies for yahoo.com if the browser session has expired."))
+    }
+    tags$ul(
+      class = "list-unstyled",
+      lapply(seq_len(nrow(news)), function(i) {
+        tags$li(
+          class = "mb-1",
+          tags$a(href = news$url[i], target = "_blank", news$title[i]),
+          tags$span(class = "text-muted small ms-2",
+                    sprintf("%s, %s", sub("^Yahoo Finance - ", "", news$source[i]),
+                            format(news$published[i], "%b %d %H:%M")))
+        )
+      })
+    )
   })
 
   output$risk_composite <- renderText({
