@@ -271,9 +271,11 @@ server <- function(input, output, session) {
       rv$errors <- character()
 
       # Price history first: quotes use it for average volume, predictions
-      # and charts use it after. One fetch per ticker per refresh.
+      # and charts use it after. Completed sessions do not change during the
+      # day, so the Refresh button keeps the 6-hour history cache and only
+      # forces fresh quotes and news. History refetches when the cache ages out.
       incProgress(0.1, detail = "Fetching price history...")
-      rv$history <- fetch_history_for_tickers(DEFAULT_TICKERS, force_refresh = force_refresh)
+      rv$history <- fetch_history_for_tickers(DEFAULT_TICKERS, force_refresh = FALSE)
 
       # Fetch stock data
       incProgress(0.1, detail = "Getting stock prices...")
