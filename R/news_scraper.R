@@ -108,7 +108,7 @@ browse_available <- function() {
 }
 
 # Load a page in the headless browser and return the result of a JS expression.
-browse_js <- function(url, js, settle_s = 2) {
+browse_js <- function(url, js, settle_s = 1) {
   run <- function(...) system2(BROWSE_BIN, c(...), stdout = TRUE, stderr = FALSE)
   run("goto", shQuote(url))
   run("wait", "--load")
@@ -152,6 +152,7 @@ yahoo_stories_to_tibble <- function(json, source_prefix = "Yahoo Finance") {
       title = t,
       url = u,
       published = parse_relative_time(m),
+      snippet = "",   # story cards carry no summary; sentiment uses title only
       # first line of the meta block is the outlet ("Simply Wall St.", "Zacks")
       source = paste0(source_prefix, " - ",
                       coalesce(str_trim(str_extract(m, "^[^\\n•]+")), "unknown"))
