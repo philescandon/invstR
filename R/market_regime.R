@@ -24,7 +24,8 @@ FRED_SERIES <- c(
   vix        = "VIXCLS",        # CBOE VIX close
   t10y2y     = "T10Y2Y",        # 10y-2y Treasury spread (pct pts)
   t10y3m     = "T10Y3M",        # 10y-3m Treasury spread (pct pts)
-  hy_oas     = "BAMLH0A0HYM2",  # ICE BofA US High Yield OAS (pct pts)
+  hy_oas     = "BAMLH0A0HYM2",  # ICE BofA US High Yield OAS (pct pts); FRED keeps ~3 years
+  baa10y     = "BAA10Y",        # Moody's Baa yield minus 10y Treasury (since 1986); HY proxy
   sahm       = "SAHMREALTIME",  # Sahm rule real-time indicator (pct pts)
   unrate     = "UNRATE",        # Unemployment rate
   fedfunds   = "DFF",           # Effective fed funds rate
@@ -143,6 +144,7 @@ build_monthly_panel <- function(inputs) {
     left_join(month_end(f$t10y2y) %>% rename(t10y2y = value), by = "month") %>%
     left_join(month_end(f$t10y3m) %>% rename(t10y3m = value), by = "month") %>%
     left_join(month_end(f$hy_oas) %>% rename(hy_oas = value), by = "month") %>%
+    left_join(month_end(f$baa10y) %>% rename(baa10y = value), by = "month") %>%
     left_join(month_end(f$sahm) %>% rename(sahm = value), by = "month") %>%
     left_join(month_end(f$unrate) %>% rename(unrate = value), by = "month") %>%
     left_join(month_end(f$fedfunds) %>% rename(fedfunds = value), by = "month") %>%
@@ -155,8 +157,18 @@ build_monthly_panel <- function(inputs) {
     arrange(month) %>%
     # Monthly/quarterly series publish with a lag; carry the last known value
     # forward so the current month is not blank.
-    fill(sahm, unrate, fedfunds, buffett, .direction = "down") %>%
+    fill(sahm, unrate, fedfunds, buffett, .direction = "down")
+  # FRED only serves the ICE BofA HY OAS for the last ~3 years. Before that,
+  # stand in Moody's Baa-minus-10y spread scaled by the HY/Baa ratio measured
+  # over the months where both exist. Without this the stress layer is blind
+  # to credit in 2008, 2020 and 2022, and the composite denominator changes
+  # when the HY series starts.
+  overlap <- panel %>% filter(!is.na(hy_oas), !is.na(baa10y))
+  hy_per_baa <- if (nrow(overlap) >= 12) mean(overlap$hy_oas) / mean(overlap$baa10y) else 1.9
+  panel <- panel %>%
     mutate(
+      hy_is_proxy = is.na(hy_oas) & !is.na(baa10y),
+      hy_oas = coalesce(hy_oas, baa10y * hy_per_baa),
       hy_chg_3m = hy_oas - lag(hy_oas, 3),
       breadth_chg_6m = 100 * (breadth / lag(breadth, 6) - 1),
       dgs10_chg_12m = dgs10 - lag(dgs10, 12),
@@ -353,33 +365,38 @@ regime_guidance <- function(bucket) {
 plot_regime_history <- function(bt) {
   d <- bt$scored %>% filter(!is.na(composite)) %>%
     mutate(peak = cummax(sp_close), dd_from_peak = 100 * (sp_close / peak - 1),
-           in_bear = dd_from_peak <= -20)
-  # Collapse consecutive bear months into shaded rectangles
-  runs <- rle(d$in_bear)
-  ends <- cumsum(runs$lengths); starts <- ends - runs$lengths + 1
-  bear_shapes <- map2(starts[runs$values], ends[runs$values], function(a, b) {
-    list(type = "rect", xref = "x", yref = "paper", x0 = d$month[a], x1 = d$month[b],
-         y0 = 0, y1 = 1, fillcolor = "rgba(120,120,120,0.18)", line = list(width = 0))
-  })
+           in_bear = dd_from_peak <= -20,
+           in_corr = dd_from_peak <= -10 & !in_bear)
+  # Collapse consecutive months in a state into shaded rectangles
+  run_shapes <- function(flag, fill) {
+    runs <- rle(flag)
+    ends <- cumsum(runs$lengths); starts <- ends - runs$lengths + 1
+    map2(starts[runs$values], ends[runs$values], function(a, b) {
+      list(type = "rect", xref = "x", yref = "paper", x0 = d$month[a], x1 = d$month[b],
+           y0 = 0, y1 = 1, fillcolor = fill, line = list(width = 0))
+    })
+  }
+  shapes <- c(run_shapes(d$in_corr, "rgba(120,120,120,0.08)"),
+              run_shapes(d$in_bear, "rgba(120,120,120,0.22)"))
   crash_months <- d %>% filter(crash_next %in% TRUE)
+  # Stress and fragility are the signal; the composite averages them and so
+  # hides a one-layer extreme (stress-only in 2020, fragility-only now).
   plotly::plot_ly() %>%
     plotly::add_lines(data = d, x = ~month, y = ~sp_close, name = "S&P 500 (right, log)",
                       yaxis = "y2", line = list(color = "#95a5a6", width = 1.5),
                       hovertemplate = "S&P %{y:,.0f}<extra></extra>") %>%
-    plotly::add_lines(data = d, x = ~month, y = ~composite, name = "Composite risk",
-                      line = list(color = "#2c3e50", width = 2)) %>%
-    plotly::add_lines(data = d, x = ~month, y = ~fragility_score, name = "Fragility",
-                      visible = "legendonly",
-                      line = list(color = "#e67e22", dash = "dot", width = 1)) %>%
-    plotly::add_lines(data = d, x = ~month, y = ~stress_score, name = "Stress",
-                      visible = "legendonly",
-                      line = list(color = "#c0392b", dash = "dash", width = 1)) %>%
+    plotly::add_lines(data = d, x = ~month, y = ~fragility_score, name = "Fragility (how far)",
+                      line = list(color = "#e67e22", width = 2)) %>%
+    plotly::add_lines(data = d, x = ~month, y = ~stress_score, name = "Stress (how soon)",
+                      line = list(color = "#c0392b", width = 2)) %>%
+    plotly::add_lines(data = d, x = ~month, y = ~composite, name = "Composite",
+                      line = list(color = "#2c3e50", width = 1, dash = "dot")) %>%
     plotly::add_markers(data = crash_months, x = ~month, y = 98,
                         name = "20%+ drop within next 12 mo",
                         marker = list(color = "#c0392b", size = 5, symbol = "square"),
                         hovertemplate = "%{x|%b %Y}: 20%+ drop followed<extra></extra>") %>%
     plotly::layout(
-      shapes = bear_shapes,
+      shapes = shapes,
       yaxis = list(title = "Risk score (0-100)", range = c(0, 100)),
       yaxis2 = list(title = "S&P 500", overlaying = "y", side = "right", type = "log",
                     tickvals = c(100, 300, 1000, 3000, 8000), showgrid = FALSE),
@@ -387,7 +404,7 @@ plot_regime_history <- function(bt) {
       legend = list(orientation = "h", y = -0.12),
       hovermode = "x unified",
       annotations = list(list(x = 0.01, y = 1.04, xref = "paper", yref = "paper",
-                              text = "Grey bands = S&P 500 at least 20% below its prior peak",
+                              text = "Grey bands = S&P 500 at least 10% (light) or 20% (dark) below its prior peak",
                               showarrow = FALSE, font = list(size = 11, color = "#7f8c8d")))
     )
 }

@@ -95,6 +95,100 @@ fetch_nyt_news <- function(query, days_back = 7) {
   })
 }
 
+# ---- Yahoo Finance via headless browser -------------------------------------
+# Yahoo renders its news client-side and the RSS feed is often empty, so rvest
+# usually returns nothing. The gstack browse binary keeps a persistent headless
+# Chromium with the user's Yahoo cookies loaded (see /setup-browser-cookies),
+# which makes the quote news page and the front page readable. If the binary
+# is missing the functions below return NULL and the older scrapers run.
+BROWSE_BIN <- path.expand("~/.claude/skills/gstack/browse/dist/browse")
+
+browse_available <- function() {
+  file.exists(BROWSE_BIN) && file.access(BROWSE_BIN, mode = 1) == 0
+}
+
+# Load a page in the headless browser and return the result of a JS expression.
+browse_js <- function(url, js, settle_s = 1) {
+  run <- function(...) system2(BROWSE_BIN, c(...), stdout = TRUE, stderr = FALSE)
+  run("goto", shQuote(url))
+  run("wait", "--load")
+  Sys.sleep(settle_s)   # let the client-side story list render
+  paste(run("js", shQuote(js)), collapse = "\n")
+}
+
+# "2h ago", "35m ago", "3d ago", "yesterday" -> POSIXct. Unknown -> now.
+parse_relative_time <- function(x, now = Sys.time()) {
+  n <- suppressWarnings(as.numeric(str_extract(x, "\\d+")))
+  unit <- str_extract(str_to_lower(x), "\\d+\\s*([mhd])") %>% str_extract("[mhd]$")
+  secs <- case_when(
+    str_detect(str_to_lower(x), "yesterday") ~ 86400,
+    is.na(n) | is.na(unit) ~ 0,
+    unit == "m" ~ n * 60,
+    unit == "h" ~ n * 3600,
+    unit == "d" ~ n * 86400,
+    TRUE ~ 0
+  )
+  now - secs
+}
+
+# JS that pulls title, link and "Source • 2h ago" line from each story card.
+YAHOO_STORY_JS <- paste0(
+  'JSON.stringify(Array.from(document.querySelectorAll(',
+  '"section[data-testid=\\"storyitem\\"]")).map(s => {',
+  'const h = s.querySelector("h3"); const a = s.querySelector("a[href]");',
+  'const m = s.querySelector("[class*=publishing]");',
+  'return {t: h ? h.innerText : "", u: a ? a.href : "", m: m ? m.innerText : ""};}))'
+)
+
+# Turn the JSON from YAHOO_STORY_JS into the standard news tibble.
+yahoo_stories_to_tibble <- function(json, source_prefix = "Yahoo Finance") {
+  items <- tryCatch(fromJSON(json), error = function(e) NULL)
+  if (is.null(items) || length(items) == 0 || !is.data.frame(items)) return(NULL)
+  items %>%
+    as_tibble() %>%
+    filter(nchar(t) > 10, nchar(u) > 0) %>%
+    distinct(t, .keep_all = TRUE) %>%
+    transmute(
+      title = t,
+      url = u,
+      published = parse_relative_time(m),
+      snippet = "",   # story cards carry no summary; sentiment uses title only
+      # first line of the meta block is the outlet ("Simply Wall St.", "Zacks")
+      source = paste0(source_prefix, " - ",
+                      coalesce(str_trim(str_extract(m, "^[^\\n•]+")), "unknown"))
+    )
+}
+
+#' Fetch a ticker's news from the logged-in Yahoo quote page
+#' @return tibble(title, url, published, source) or NULL
+fetch_yahoo_news_browse <- function(ticker) {
+  if (!browse_available()) return(NULL)
+  tryCatch({
+    json <- browse_js(paste0("https://finance.yahoo.com/quote/", ticker, "/news"), YAHOO_STORY_JS)
+    out <- yahoo_stories_to_tibble(json)
+    if (is.null(out)) message(paste("No Yahoo (browser) news for", ticker))
+    out
+  }, error = function(e) {
+    message(paste("Yahoo (browser) news failed for", ticker, ":", e$message))
+    NULL
+  })
+}
+
+#' Fetch market-wide headlines from the Yahoo Finance front page
+#' @return tibble with ticker = "MARKET", or NULL
+fetch_yahoo_market_news <- function() {
+  if (!browse_available()) return(NULL)
+  tryCatch({
+    json <- browse_js("https://finance.yahoo.com/news/", YAHOO_STORY_JS)
+    out <- yahoo_stories_to_tibble(json)
+    if (is.null(out)) return(NULL)
+    out %>% arrange(desc(published)) %>% head(15) %>% mutate(ticker = "MARKET")
+  }, error = function(e) {
+    message(paste("Yahoo (browser) market news failed:", e$message))
+    NULL
+  })
+}
+
 #' Fetch news from Yahoo Finance
 #'
 #' @param ticker Stock ticker symbol
@@ -351,22 +445,23 @@ fetch_news_for_ticker <- function(ticker, company_name = NULL) {
   # Use company name if provided, otherwise use ticker
   search_query <- company_name %||% ticker
 
-  # Try Google Finance first - most reliable for stock news
-  google_finance_news <- fetch_google_finance_news(ticker)
-  Sys.sleep(0.5)
-
-  # Add small delays between requests
-  nyt_news <- fetch_nyt_news(search_query)
-  Sys.sleep(0.5)
-
-  yahoo_news <- fetch_yahoo_news(ticker)
-  Sys.sleep(0.5)
-
-  google_news <- fetch_google_news(search_query)
-  Sys.sleep(0.5)
-
-  # Combine all sources - Google Finance first priority
-  all_news <- bind_rows(google_finance_news, nyt_news, yahoo_news, google_news)
+  # The logged-in Yahoo page (headless browser) is the reliable source. The
+  # HTTP scrapers below are flaky (Google News fails to connect, Yahoo RSS is
+  # often empty) so they only run when the browser gives fewer than 5 items.
+  browser_news <- fetch_yahoo_news_browse(ticker)
+  if (!is.null(browser_news) && nrow(browser_news) >= 5) {
+    all_news <- browser_news
+  } else {
+    google_finance_news <- fetch_google_finance_news(ticker)
+    Sys.sleep(0.5)
+    nyt_news <- fetch_nyt_news(search_query)
+    Sys.sleep(0.5)
+    yahoo_news <- fetch_yahoo_news(ticker)
+    Sys.sleep(0.5)
+    google_news <- fetch_google_news(search_query)
+    Sys.sleep(0.5)
+    all_news <- bind_rows(browser_news, google_finance_news, nyt_news, yahoo_news, google_news)
+  }
 
   # Check if we have any data
   if (is.null(all_news) || nrow(all_news) == 0) {
@@ -453,6 +548,11 @@ safely_fetch_news <- function(tickers, stock_data = NULL, force_refresh = FALSE)
     # Be respectful with request rate
     Sys.sleep(1)
   }
+
+  # Market-wide headlines from the front page, keyed "MARKET" so per-ticker
+  # consumers ignore them and the Market Risk tab can show them.
+  market_news <- fetch_yahoo_market_news()
+  if (!is.null(market_news)) news_by_ticker[["MARKET"]] <- market_news
 
   # Try to load old cached news if nothing was fetched
   if (length(news_by_ticker) == 0) {
